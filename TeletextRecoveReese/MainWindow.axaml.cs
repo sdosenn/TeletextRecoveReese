@@ -2482,6 +2482,13 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (commandModifier && e.Key == Key.F)
+        {
+            e.Handled = true;
+            ShowFindInPage(allPages: e.KeyModifiers.HasFlag(KeyModifiers.Shift));
+            return;
+        }
+
         if (commandModifier && e.Key == Key.A)
         {
             e.Handled = true;
@@ -3006,6 +3013,407 @@ public partial class MainWindow : Window
 
     private async void OnPasteClicked(object? sender, RoutedEventArgs e) =>
         await PasteIntoActiveGridAsync();
+
+    private void OnFindInPageClicked(object? sender, RoutedEventArgs e) => ShowFindInPage(allPages: false);
+
+    private void OnNativeFindInPageClicked(object? sender, EventArgs e) => ShowFindInPage(allPages: false);
+
+    private void OnFindInAllPagesClicked(object? sender, RoutedEventArgs e) => ShowFindInPage(allPages: true);
+
+    private void OnNativeFindInAllPagesClicked(object? sender, EventArgs e) => ShowFindInPage(allPages: true);
+
+    private Window? _findInPageWindow;
+    private bool _findInAllPages;
+    private Action? _updateFindMode;
+
+    private readonly record struct FindTarget(
+        (int magazine, int page, int subpage) Address, int Version, PageInstance Instance);
+
+    /// <summary>A page in the Find in all pages list, with its broadcast versions that match.</summary>
+    private sealed record FindResultRow(
+        (int magazine, int page, int subpage) Address,
+        IReadOnlyList<int> MatchingVersions,
+        int MatchCount,
+        int Versions,
+        string Context)
+    {
+        public override string ToString()
+        {
+            string address = $"P{Address.magazine}{Address.page:X2}-{Address.subpage:X4}";
+            string count = MatchCount == 1 ? "1 match" : $"{MatchCount:N0} matches";
+            string versions = Versions > 1 ? $" in {MatchingVersions.Count} of {Versions} versions" : string.Empty;
+            return $"{address}   {count}{versions}\n    {Context}";
+        }
+    }
+
+    /// <summary>
+    /// Every page of the active pane in page order: squashed pages, or every
+    /// version of every broadcast page.
+    /// </summary>
+    private (List<FindTarget> Targets, Func<FindTarget, TeletextPage?> PageOf) GetFindTargets(
+        TeletextGridControl grid)
+    {
+        bool squash = grid == SquashGrid;
+        PageStore store = squash ? _squashStore : _store;
+        var targets = new List<FindTarget>();
+        foreach (var address in store.GetKnownAddresses())
+        {
+            var instances = store.GetInstances(address.magazine, address.page, address.subpage);
+            // A squashed address shows only its first instance.
+            int versions = squash ? Math.Min(instances.Count, 1) : instances.Count;
+            for (int version = 0; version < versions; version++)
+                targets.Add(new FindTarget(address, version, instances[version]));
+        }
+        if (squash) return (targets, target => target.Instance.Page);
+
+        byte[][] packets = _broadcastPackets.ToArray();
+        return (targets, target =>
+        {
+            // Only the shown version is kept decoded; decode the others into a scratch page.
+            var page = new TeletextPage
+            {
+                Magazine = target.Instance.Magazine,
+                PageNumber = target.Instance.PageNumber,
+                SubPage = target.Instance.Subpage,
+            };
+            for (int row = 0; row < 26; row++)
+            {
+                int packetIndex = target.Instance.BroadcastRowPacketIndices[row];
+                if (packetIndex >= 0 && packetIndex < packets.Length)
+                    PageAssembler.ApplyRow(page, row, packets[packetIndex], packetIndex);
+            }
+            return page;
+        });
+    }
+
+    /// <summary>Counts every match in the active pane, one row per page.</summary>
+    private async Task<(List<FindResultRow> Rows, int Matches)> FindAllPagesAsync(
+        TeletextGridControl grid, Func<TeletextPage, IReadOnlyList<TeletextTextMatch>> search,
+        IProgress<int> progress)
+    {
+        var (targets, pageOf) = GetFindTargets(grid);
+        (List<FindResultRow>, int) Scan()
+        {
+            var rows = new List<FindResultRow>();
+            int total = 0, searched = 0, reported = -1;
+            foreach (var group in targets.GroupBy(target => target.Address))
+            {
+                int matches = 0, versions = 0;
+                var matchingVersions = new List<int>();
+                string context = string.Empty;
+                foreach (FindTarget target in group)
+                {
+                    versions++;
+                    int percent = (int)(100L * searched++ / Math.Max(targets.Count, 1));
+                    if (percent != reported) progress.Report(reported = percent);
+                    if (pageOf(target) is not { } page || search(page) is not { Count: > 0 } found) continue;
+                    matches += found.Count;
+                    if (matchingVersions.Count == 0)
+                        context = TeletextPageSearch.RowText(page, found[0].Row).Trim();
+                    matchingVersions.Add(target.Version);
+                }
+                if (matchingVersions.Count == 0) continue;
+                total += matches;
+                rows.Add(new FindResultRow(group.Key, matchingVersions, matches, versions, context));
+            }
+            return (rows, total);
+        }
+        return await Task.Run(Scan);
+    }
+
+    private static string FindWindowTitle(bool allPages) => allPages ? "Find in all pages" : "Find";
+
+    /// <summary>
+    /// One find window serves both commands; opening it with the other command
+    /// switches what it searches and keeps the text.
+    /// </summary>
+    private void ShowFindInPage(bool allPages)
+    {
+        _findInAllPages = allPages;
+        if (_findInPageWindow is { } open)
+        {
+            open.Title = FindWindowTitle(allPages);
+            _updateFindMode?.Invoke();
+            open.Activate();
+            return;
+        }
+
+        var query = new TextBox { Watermark = "Text on the page" };
+        var matchCase = new CheckBox { Content = "Match case" };
+        var matchDiacritics = new CheckBox { Content = "Match diacritics" };
+        ToolTip.SetTip(matchDiacritics, "When off, c also finds č and ć");
+        var previous = new Button { Content = "Previous", MinWidth = 90 };
+        var next = new Button { Content = "Next", MinWidth = 90, IsDefault = true };
+        var close = new Button { Content = "Close", MinWidth = 90, IsCancel = true };
+        var findAll = new Button { Content = "Find all", MinWidth = 90 };
+        ToolTip.SetTip(findAll, "Lists every page with a match");
+        // Fixed width with trimmed one-line texts, so status changes never resize the window.
+        var status = new TextBlock
+        {
+            Foreground = Brushes.LightGray,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            MinHeight = 18,
+        };
+        var resultSummary = new TextBlock { FontWeight = FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis };
+        var results = new ListBox { Height = 280 };
+        var resultPanel = new StackPanel { Spacing = 8, Children = { resultSummary, results } };
+        var window = new Window
+        {
+            Title = FindWindowTitle(allPages),
+            Width = 440,
+            SizeToContent = SizeToContent.Height,
+            CanResize = false,
+            ShowInTaskbar = false,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Content = new StackPanel
+            {
+                Margin = new Thickness(18),
+                Spacing = 12,
+                Children =
+                {
+                    query,
+                    new Grid
+                    {
+                        ColumnDefinitions = new ColumnDefinitions("*,Auto"),
+                        Children =
+                        {
+                            new StackPanel
+                            {
+                                Orientation = Orientation.Horizontal,
+                                Spacing = 16,
+                                VerticalAlignment = VerticalAlignment.Center,
+                                Children = { matchCase, matchDiacritics },
+                            },
+                            new Border { [Grid.ColumnProperty] = 1, Child = findAll },
+                        },
+                    },
+                    status,
+                    new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal,
+                        HorizontalAlignment = HorizontalAlignment.Right,
+                        Spacing = 8,
+                        Children = { previous, next, close },
+                    },
+                    resultPanel,
+                },
+            },
+        };
+
+        bool searching = false;
+        bool restartResult = false;
+        bool resultStepBackward = false;
+        void UpdateButtons()
+        {
+            bool resultChosen = results.SelectedItem is FindResultRow;
+            findAll.IsEnabled = !searching;
+            previous.IsEnabled = next.IsEnabled = !searching && (!_findInAllPages || resultChosen);
+            findAll.IsDefault = _findInAllPages;
+            next.IsDefault = !_findInAllPages;
+        }
+
+        void ShowResultPage(TeletextGridControl grid, (int magazine, int page, int subpage) address, int version)
+        {
+            if (grid == SquashGrid) SelectSquashAddress(address);
+            else SelectBroadcastAddress(address, version);
+            grid.IsActive = true;
+            (grid == SquashGrid ? BroadcastGrid : SquashGrid).IsActive = false;
+        }
+
+        // In Find in all pages, Previous and Next move through the matches of the
+        // page chosen in the list and then through its other matching versions.
+        void Find(bool forward)
+        {
+            if (searching) return;
+            FindResultRow? row = null;
+            TeletextGridControl? grid;
+            if (_findInAllPages)
+            {
+                row = results.SelectedItem as FindResultRow;
+                grid = results.Tag as TeletextGridControl;
+                if (row is null || grid is null)
+                {
+                    status.Text = "Use Find all and choose a page";
+                    return;
+                }
+            }
+            else
+            {
+                grid = IsActiveGrid();
+            }
+            string text = query.Text ?? string.Empty;
+            if (text.Length == 0)
+            {
+                status.Text = Hint();
+                return;
+            }
+            bool caseSensitive = matchCase.IsChecked == true;
+            bool diacritics = matchDiacritics.IsChecked == true;
+            IReadOnlyList<TeletextTextMatch> Search(TeletextPage searched) =>
+                TeletextPageSearch.Find(searched, text, caseSensitive, diacritics);
+            int ShownVersion() => grid == SquashGrid ? 0 : Math.Max(VersionComboBox.SelectedIndex, 0);
+
+            // Continue from the selection, so Next after a match moves on to the following one.
+            int position = grid?.Page is null ? -1 : grid.SelectedRow * TeletextLayout.Columns + grid.SelectedColumn;
+            if (row is not null)
+            {
+                bool onRow = (grid == SquashGrid ? TryGetSquashAddress(out var shown) : TryGetBroadcastAddress(out shown))
+                    && shown == row.Address && row.MatchingVersions.Contains(ShownVersion());
+                if (restartResult || !onRow)
+                {
+                    ShowResultPage(grid!, row.Address, forward ? row.MatchingVersions[0] : row.MatchingVersions[^1]);
+                    position = forward ? -1 : int.MaxValue;
+                }
+                restartResult = false;
+            }
+            if (grid?.Page is not { } page)
+            {
+                status.Text = "No page is open";
+                return;
+            }
+
+            static int Position(TeletextTextMatch match) => match.Row * TeletextLayout.Columns + match.Column;
+            IReadOnlyList<TeletextTextMatch> matches = Search(page);
+            int index = forward
+                ? matches.ToList().FindIndex(match => Position(match) > position)
+                : matches.ToList().FindLastIndex(match => Position(match) < position);
+            if (index < 0 && row is not null)
+            {
+                int target = Math.Max(row.MatchingVersions.ToList().IndexOf(ShownVersion()), 0) + (forward ? 1 : -1);
+                if (target < 0 || target >= row.MatchingVersions.Count)
+                {
+                    // Past the page's last (or first) match: continue on the next
+                    // (or previous) page in the list, wrapping around.
+                    int count = results.ItemCount;
+                    int nextRow = ((results.SelectedIndex + (forward ? 1 : -1)) % count + count) % count;
+                    if (nextRow == results.SelectedIndex)
+                    {
+                        restartResult = true;
+                        Find(forward);
+                        return;
+                    }
+                    resultStepBackward = !forward;
+                    results.SelectedIndex = nextRow;
+                    results.ScrollIntoView(results.SelectedItem!);
+                    return;
+                }
+                ShowResultPage(grid, row.Address, row.MatchingVersions[target]);
+                matches = grid.Page is { } version ? Search(version) : [];
+            }
+            if (matches.Count == 0)
+            {
+                status.Text = "No matches";
+                return;
+            }
+            if (index < 0) index = forward ? 0 : matches.Count - 1;
+
+            TeletextTextMatch match = matches[index];
+            grid.MoveSelectionTo(match.Column, match.Row);
+            grid.SetSelectionSize(match.Length, 1);
+            string where = string.Empty;
+            if (row is not null)
+            {
+                where = $"P{row.Address.magazine}{row.Address.page:X2}-{row.Address.subpage:X4}";
+                if (grid == BroadcastGrid) where += $" v{ShownVersion()}";
+                where += ": ";
+            }
+            status.Text = $"{where}{index + 1} of {matches.Count}";
+            if (row is { MatchingVersions.Count: > 1 })
+                status.Text += $" · version {row.MatchingVersions.ToList().IndexOf(ShownVersion()) + 1} of {row.MatchingVersions.Count}";
+        }
+
+        async void FindAll()
+        {
+            if (searching) return;
+            TeletextGridControl? grid = IsActiveGrid();
+            string text = query.Text ?? string.Empty;
+            if (grid is null || text.Length == 0) return;
+            bool caseSensitive = matchCase.IsChecked == true;
+            bool diacritics = matchDiacritics.IsChecked == true;
+            searching = true;
+            string? message = null;
+            UpdateButtons();
+            status.Text = "Searching… 0%";
+            try
+            {
+                var progress = new Progress<int>(percent =>
+                {
+                    if (searching) status.Text = $"Searching… {percent}%";
+                });
+                var (rows, total) = await FindAllPagesAsync(
+                    grid, page => TeletextPageSearch.Find(page, text, caseSensitive, diacritics), progress);
+                results.Tag = grid;
+                results.ItemsSource = rows;
+                int versions = rows.Sum(row => row.MatchingVersions.Count);
+                resultSummary.Text =
+                    $"{total:N0} {(total == 1 ? "match" : "matches")} on {rows.Count:N0} {(rows.Count == 1 ? "page" : "pages")}"
+                    + (versions > rows.Count ? $" ({versions:N0} versions)" : string.Empty);
+                // The window grows for the list only once there is something in it.
+                resultPanel.IsVisible = rows.Count > 0;
+                if (rows.Count == 0) message = $"No matches for \"{text}\"";
+            }
+            finally
+            {
+                searching = false;
+                status.Text = message ?? Hint();
+                UpdateButtons();
+            }
+        }
+
+        results.SelectionChanged += (_, _) =>
+        {
+            UpdateButtons();
+            if (results.SelectedItem is not FindResultRow) return;
+            // Show the first match of the chosen page (the last when Previous
+            // stepped back onto it); Next continues from there.
+            restartResult = true;
+            bool forward = !resultStepBackward;
+            resultStepBackward = false;
+            Find(forward);
+        };
+        string Hint() => !_findInAllPages
+            ? "Search the text on the current page"
+            : results.ItemCount > 0 && results.SelectedItem is null
+                ? "Choose a page to step through its matches"
+                : "Search every page with Find all";
+
+        void UpdateMode()
+        {
+            status.Text = Hint();
+            findAll.IsVisible = _findInAllPages;
+            resultPanel.IsVisible = _findInAllPages && results.ItemCount > 0;
+            UpdateButtons();
+        }
+        _updateFindMode = UpdateMode;
+        UpdateMode();
+        findAll.Click += (_, _) => FindAll();
+        next.Click += (_, _) => Find(forward: true);
+        previous.Click += (_, _) => Find(forward: false);
+        close.Click += (_, _) => window.Close();
+        query.TextChanged += (_, _) => status.Text = Hint();
+        // Tunnel so Shift+Enter is handled before the default Next button sees Enter.
+        window.AddHandler(KeyDownEvent, (_, e) =>
+        {
+            if (e.Key == Key.Enter && e.KeyModifiers.HasFlag(KeyModifiers.Shift))
+            {
+                e.Handled = true;
+                Find(forward: false);
+            }
+            else if (e.Key == Key.F3)
+            {
+                e.Handled = true;
+                Find(forward: !e.KeyModifiers.HasFlag(KeyModifiers.Shift));
+            }
+        }, RoutingStrategies.Tunnel);
+        window.Opened += (_, _) => query.Focus();
+        window.Closed += (_, _) =>
+        {
+            _findInPageWindow = null;
+            _updateFindMode = null;
+        };
+        _findInPageWindow = window;
+        window.Show(this);
+    }
 
     private void OnNativeSelectAllClicked(object? sender, EventArgs e)
     {
