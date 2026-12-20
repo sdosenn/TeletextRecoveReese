@@ -9,7 +9,7 @@ Capture VBI, deconvolve and restore teletext from tapes all in one cross-platfor
   </a>
 </p>
 
-<img width="850" height="608" alt="TeletextRecoveReese preview" src="https://github.com/user-attachments/assets/44b0fcb3-55d9-4319-93ae-7e0ebbebd968" />
+<img width="2077" height="1127" alt="TeletextRecoveReese preview" src="https://github.com/user-attachments/assets/e39f6cd2-db11-4bca-8855-79368a0717a3" />
 
 
 ## Realtime VBI capture and deconvolving chain
@@ -18,14 +18,20 @@ No need to store data to disk and separately deconvolve it later. Do it all in o
 Raw VBI can be stored for preservation if needed.<br>
 You can also hot swap tapes to quickly date taped broadcasts.<br>
 
-<img width="780" height="452" alt="TeletextRecoveReese preview" src="https://github.com/user-attachments/assets/4263db68-66a8-4cfc-b447-ec28574045d8" />
+<img width="1994" height="1112" alt="TeletextRecoveReese preview" src="https://github.com/user-attachments/assets/1d6dc10f-723d-4a6a-a966-86c267077234" />
+
 
 ## Decoding methods
-**Pattern matching** compares the signal with patterns trained for the selected tape format (VHS, VHS composite, VHS RF tap, Betamax, Grundig 2x4).<br>
-It requires a graphic card with OpenCL support. Any GPU made in the past 10 years should generally work but newer the GPU the better.<br>
+**Pattern matching** compares the signal with patterns trained for the selected tape format<br>(VHS, VHS composite, VHS RF tap, Betamax, Grundig 2x4).<br>
+It requires a graphic card with OpenCL support.<br>Any GPU made in the past 10 years should generally work but newer the GPU the better.<br>
 <br>
 **MLSE (adaptive)** learns the signal of every line from the tape itself and finds the most likely bits, without trained patterns.<br>
-It runs on the CPU, fast enough for live capture without a GPU, and reads worn tapes better, especially RF tap captures.
+It runs fast enough for live capture on CPU and reads worn tapes better, especially RF tap captures.
+
+## How to achieve the cleanest and the best possible capture?
+Do a RF tap on the VCR and combine [OxideRF](https://github.com/sdosenn/OxideRF) and TeletextRecoveReese using MLSE.<br>
+This combination works in realtime too.
+
 
 ## Supported capture cards
 
