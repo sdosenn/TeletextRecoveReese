@@ -4,8 +4,8 @@ Cross-platform tool for teletext recovery, developed with AI tools.<br>
 Capture VBI, deconvolve and restore teletext from tapes all in one cross-platform GUI application.
 
 <p align="left">
-  <a href="https://github.com/sdosenn/TeletextRecoveReese/releases/tag/0.9.5-beta">
-    <img src="https://img.shields.io/badge/Download_latest_release-0.9.5_beta-2ea44f?style=for-the-badge&logo=github" alt="Download TeletextRecoveReese 0.9.5 beta">
+  <a href="https://github.com/sdosenn/TeletextRecoveReese/releases/tag/0.9.6-beta">
+    <img src="https://img.shields.io/badge/Download_latest_release-0.9.6_beta-2ea44f?style=for-the-badge&logo=github" alt="Download TeletextRecoveReese 0.9.6 beta">
   </a>
 </p>
 
