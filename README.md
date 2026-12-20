@@ -20,9 +20,12 @@ You can also hot swap tapes to quickly date taped broadcasts.<br>
 
 <img width="780" height="452" alt="TeletextRecoveReese preview" src="https://github.com/user-attachments/assets/4263db68-66a8-4cfc-b447-ec28574045d8" />
 
-## Required GPU
-Deconvolution requires a graphic card with OpenCL support.<br>
-Any GPU made in the past 10 years should generally work but newer the GPU the better.
+## Decoding methods
+**Pattern matching** compares the signal with patterns trained for the selected tape format (VHS, VHS composite, VHS RF tap, Betamax, Grundig 2x4).<br>
+It requires a graphic card with OpenCL support. Any GPU made in the past 10 years should generally work but newer the GPU the better.<br>
+<br>
+**MLSE (adaptive)** learns the signal of every line from the tape itself and finds the most likely bits, without trained patterns.<br>
+It runs on the CPU, fast enough for live capture without a GPU, and reads worn tapes better, especially RF tap captures.
 
 ## Supported capture cards
 
