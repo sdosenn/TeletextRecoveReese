@@ -13,6 +13,16 @@ public enum VbiTapeFormat
     VhsComposite = 4,
 }
 
+/// <summary>How the bits of a detected Teletext line are read.</summary>
+// Values are stored in the session state, so existing ones must not change.
+public enum VbiDecodingMethod
+{
+    /// <summary>The trained pattern tables of the selected tape format, on OpenCL.</summary>
+    PatternMatching = 0,
+    /// <summary>Sequence estimation with a channel model fitted to every line, on the CPU.</summary>
+    Mlse = 1,
+}
+
 public sealed record VbiCaptureOptions(
     string Name,
     double SampleRate,
@@ -32,7 +42,8 @@ public sealed record VbiCaptureOptions(
     int ExtraRoll = 0,
     VbiTapeFormat TapeFormat = VbiTapeFormat.Vhs,
     // Amplify weak lines to the level of the strongest recent lines before detection.
-    bool EqualizeLineLevels = false);
+    bool EqualizeLineLevels = false,
+    VbiDecodingMethod DecodingMethod = VbiDecodingMethod.PatternMatching);
 
 public readonly record struct VbiDeconvolutionProgress(
     long ProcessedLines,

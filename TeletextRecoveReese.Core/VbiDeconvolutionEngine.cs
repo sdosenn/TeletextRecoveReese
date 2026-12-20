@@ -155,8 +155,12 @@ public static class VbiDeconvolutionEngine
         // These are mostly GPU command queues waiting on blocking transfers, not
         // CPU-bound workers. Keep more queues than logical CPU cores in flight so
         // uploads, kernels and result reads from another line can cover that wait.
-        int workerCount = Math.Clamp(Environment.ProcessorCount * 2, 4, 24);
-        var matchers = new OpenClVhsPatternMatcher[workerCount];
+        bool mlse = options.DecodingMethod == VbiDecodingMethod.Mlse;
+        // MLSE runs on the CPU, one worker per core.
+        int workerCount = mlse
+            ? Math.Max(1, Environment.ProcessorCount)
+            : Math.Clamp(Environment.ProcessorCount * 2, 4, 24);
+        var matchers = new OpenClVhsPatternMatcher[mlse ? 0 : workerCount];
         try
         {
             for (int i = 0; i < matchers.Length; i++)
@@ -253,7 +257,7 @@ public static class VbiDeconvolutionEngine
             int nextDecodeIndex = -1;
             await Task.WhenAll(Enumerable.Range(0, workerCount).Select(worker => Task.Run(() =>
             {
-                OpenClVhsPatternMatcher matcher = matchers[worker];
+                OpenClVhsPatternMatcher? matcher = mlse ? null : matchers[worker];
                 while (true)
                 {
                     int index = Interlocked.Increment(ref nextDecodeIndex);
@@ -261,6 +265,11 @@ public static class VbiDeconvolutionEngine
                     cancellationToken.ThrowIfCancellationRequested();
                     PreparedLine? prepared = preparedLines[index];
                     if (prepared is null) continue;
+                    if (matcher is null)
+                    {
+                        if (prepared.Waveform is { } waveform) decoded[index] = MlseTeletextDecoder.Decode(waveform);
+                        continue;
+                    }
                     float[] bits = prepared.Pll ?? prepared.Nominal;
                     matcher.UploadLine(bits);
                     byte[] packet = DecodePacket(matcher, bits);
@@ -320,7 +329,9 @@ public static class VbiDeconvolutionEngine
                 ? processed / (double)options.FieldLines / captureTimer.Elapsed.TotalSeconds
                 : 0));
         return new VbiDeconvolutionResult(processed, teletext, written,
-            $"{matchers[0].DeviceDescription} ({workerCount} parallel OpenCL workers)");
+            mlse
+                ? $"MLSE on the CPU ({workerCount} workers)"
+                : $"{matchers[0].DeviceDescription} ({workerCount} parallel OpenCL workers)");
         }
         finally
         {
@@ -382,7 +393,8 @@ public static class VbiDeconvolutionEngine
 
     private sealed record VbiResamplePlan(int Length, int[] Left, float[] Fraction);
     private sealed record CapturedLine(byte[] Raw, int FieldLine);
-    private sealed record PreparedLine(float[] Nominal, float[]? Pll);
+    // Waveform: the resampled line from the clock run-in on, kept for MLSE.
+    private sealed record PreparedLine(float[] Nominal, float[]? Pll, float[]? Waveform = null);
 
     private static VbiResamplePlan CreateResamplePlan(VbiCaptureOptions options)
     {
@@ -519,6 +531,7 @@ public static class VbiDeconvolutionEngine
         PreparedLine? preparedLine = BuildPreparedLine(
             resampled, plan.Length, bestStart, bitWidth,
             manualPacketSpanSamples, null, null,
+            options.DecodingMethod == VbiDecodingMethod.Mlse,
             out detectedEndSample);
         if (preparedLine is null) return null;
         detectedStartSample = (int)Math.Round(bestStart * bitWidth / 8.0);
@@ -555,6 +568,7 @@ public static class VbiDeconvolutionEngine
         PreparedLine? clipped = BuildPreparedLine(
             resampled, sampleCount, clippedStart, bitWidth,
             manualPacketSpanSamples, clippedLow, clippedHigh,
+            options.DecodingMethod == VbiDecodingMethod.Mlse,
             out detectedEndSample);
         if (clipped is null) return null;
         detectedStartSample = (int)Math.Round(
@@ -817,6 +831,7 @@ public static class VbiDeconvolutionEngine
         double manualPacketSpanSamples,
         float? clippedSignalLow,
         float? clippedSignalHigh,
+        bool keepWaveform,
         out int detectedEndSample)
     {
         detectedEndSample = -1;
@@ -883,7 +898,18 @@ public static class VbiDeconvolutionEngine
             ? adjustedBoundaries[TeletextPacketBits]
             : start + TeletextPacketBits * 8.0;
         detectedEndSample = (int)Math.Round(endPosition * bitWidth / 8.0);
-        return new PreparedLine(nominalBits, adjustedBits);
+        float[]? waveform = null;
+        if (keepWaveform)
+        {
+            // Samples outside the captured line (a clipped clock run-in) are NaN.
+            waveform = new float[MlseTeletextDecoder.WaveformLength];
+            for (int i = 0; i < waveform.Length; i++)
+            {
+                int sample = start + i;
+                waveform[i] = sample >= 0 && sample < sampleCount ? samples[sample] : float.NaN;
+            }
+        }
+        return new PreparedLine(nominalBits, adjustedBits, waveform);
     }
 
     private static double[]? BuildManualEndBoundaries(
